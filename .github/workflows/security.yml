@@ -1,0 +1,384 @@
+name: Security
+
+# Dependency audits, secret scanning, workflow linting, Dockerfile linting and container image
+# scanning. Accepted-risk ignore files live in the calling repository; every entry must carry an
+# expiry date (see "Check accepted-risk ignore files" below and the README).
+#
+# The caller job must grant contents: read and pull-requests: read (gitleaks lists a pull
+# request's commits through the API). No workflow-level concurrency here: it would share the
+# caller's group.
+
+on:
+  workflow_call:
+    inputs:
+      has-python:
+        description: Audit the uv lockfile with pip-audit.
+        required: false
+        type: boolean
+        default: true
+      has-node:
+        description: Audit the npm package in node-working-directory.
+        required: false
+        type: boolean
+        default: false
+      has-docker:
+        description: Lint Dockerfiles and compose.yaml, build the compose images and scan them.
+        required: false
+        type: boolean
+        default: false
+      node-working-directory:
+        description: Directory holding package.json and package-lock.json for npm audit.
+        required: false
+        type: string
+        default: "."
+      node-version-file:
+        description: Node version file for actions/setup-node. Empty means <node-working-directory>/.nvmrc.
+        required: false
+        type: string
+        default: ""
+      zizmor-version:
+        description: zizmor version run with uvx against .github/.
+        required: false
+        type: string
+        default: "1.33.1"
+      trivy-version:
+        description: Trivy version installed by aquasecurity/setup-trivy.
+        required: false
+        type: string
+        default: v0.76.2
+      trivyignore-file:
+        description: Trivy accepted-risk file for the image scan (checked when has-docker).
+        required: false
+        type: string
+        default: .trivyignore
+      pip-audit-ignore-file:
+        description: pip-audit accepted-risk file (checked when has-python).
+        required: false
+        type: string
+        default: security/pip-audit-ignore.txt
+      npm-audit-ignore-file:
+        description: npm audit accepted-risk file (checked when has-node).
+        required: false
+        type: string
+        default: security/npm-audit-ignore.txt
+      hadolint-config:
+        description: hadolint config file. Empty runs hadolint with its defaults.
+        required: false
+        type: string
+        default: .hadolint.yaml
+      dockerfiles:
+        description: Space-separated Dockerfile paths to lint. Empty lints every tracked Dockerfile.
+        required: false
+        type: string
+        default: ""
+      sbom-artifact-name:
+        description: Name of the artifact holding the CycloneDX SBOMs.
+        required: false
+        type: string
+        default: sbom
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks-action lists the PR's commits via the API to scan only those
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.has-node
+        with:
+          node-version-file: ${{ inputs.node-version-file || format('{0}/.nvmrc', inputs.node-working-directory) }}
+          cache: npm
+          cache-dependency-path: ${{ format('{0}/package-lock.json', inputs.node-working-directory) }}
+      - name: Check accepted-risk ignore files
+        # Every entry is one line: <ID> exp:<YYYY-MM-DD> <reason...>
+        # Blank lines and lines starting with # are allowed. An entry fails when the exp: field is
+        # missing or malformed, the reason is empty, or the expiry date is earlier than today (UTC).
+        # A file that is enabled but missing fails too.
+        env:
+          HAS_PYTHON: ${{ inputs.has-python }}
+          HAS_NODE: ${{ inputs.has-node }}
+          HAS_DOCKER: ${{ inputs.has-docker }}
+          TRIVYIGNORE_FILE: ${{ inputs.trivyignore-file }}
+          PIP_AUDIT_IGNORE_FILE: ${{ inputs.pip-audit-ignore-file }}
+          NPM_AUDIT_IGNORE_FILE: ${{ inputs.npm-audit-ignore-file }}
+        run: |
+          ignore_files=()
+          if [ "$HAS_DOCKER" = true ] && [ -n "$TRIVYIGNORE_FILE" ]; then ignore_files+=("$TRIVYIGNORE_FILE"); fi
+          if [ "$HAS_PYTHON" = true ] && [ -n "$PIP_AUDIT_IGNORE_FILE" ]; then ignore_files+=("$PIP_AUDIT_IGNORE_FILE"); fi
+          if [ "$HAS_NODE" = true ] && [ -n "$NPM_AUDIT_IGNORE_FILE" ]; then ignore_files+=("$NPM_AUDIT_IGNORE_FILE"); fi
+          today_utc="$(date -u +%Y-%m-%d)"
+          error_count=0
+          entry_count=0
+
+          report_error() {
+            echo "::error file=$1,line=$2::$3"
+            echo "ERROR $1:$2: $3" >&2
+            error_count=$((error_count + 1))
+          }
+
+          for ignore_file in "${ignore_files[@]}"; do
+            if [ ! -f "$ignore_file" ]; then
+              report_error "$ignore_file" 0 "file is missing"
+              continue
+            fi
+            file_label="$ignore_file"
+            line_number=0
+            while IFS= read -r line_text || [ -n "$line_text" ]; do
+              line_number=$((line_number + 1))
+              trimmed_text="$(printf '%s' "$line_text" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+              case "$trimmed_text" in
+                '' | '#'*) continue ;;
+              esac
+              entry_count=$((entry_count + 1))
+              ignore_id=""
+              expiry_field=""
+              reason_text=""
+              read -r ignore_id expiry_field reason_text <<<"$trimmed_text" || true
+              case "$expiry_field" in
+                exp:*) ;;
+                *)
+                  report_error "$file_label" "$line_number" "'$ignore_id' is missing 'exp:YYYY-MM-DD' as the second field"
+                  continue
+                  ;;
+              esac
+              expiry_date="${expiry_field#exp:}"
+              if ! printf '%s' "$expiry_date" | grep -Eq '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'; then
+                report_error "$file_label" "$line_number" "'$ignore_id' has a malformed expiry '$expiry_field' (want exp:YYYY-MM-DD)"
+                continue
+              fi
+              if [ -z "$reason_text" ]; then
+                report_error "$file_label" "$line_number" "'$ignore_id' has no reason after the expiry date"
+                continue
+              fi
+              if [[ "$expiry_date" < "$today_utc" ]]; then
+                report_error "$file_label" "$line_number" "'$ignore_id' expired on $expiry_date (today is $today_utc UTC): fix it or renew the entry"
+                continue
+              fi
+            done <"$ignore_file"
+          done
+
+          if [ "$error_count" -gt 0 ]; then
+            echo "check-ignores: $error_count problem(s) in $entry_count entr(ies)" >&2
+            exit 1
+          fi
+          echo "check-ignores: $entry_count active entr(ies) in ${#ignore_files[@]} file(s), all valid"
+      - name: Lint workflows with zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIZMOR_VERSION: ${{ inputs.zizmor-version }}
+        run: uvx "zizmor@${ZIZMOR_VERSION}" .github/
+      - name: Audit Python dependencies
+        if: inputs.has-python
+        env:
+          IGNORE_FILE: ${{ inputs.pip-audit-ignore-file }}
+        run: |
+          ignore_args=()
+          if [ -n "$IGNORE_FILE" ] && [ -f "$IGNORE_FILE" ]; then
+            while IFS= read -r ignore_id; do
+              echo "pip-audit: ignoring $ignore_id (accepted risk in $IGNORE_FILE)"
+              ignore_args+=(--ignore-vuln "$ignore_id")
+            done < <(grep -Ev '^[[:space:]]*(#|$)' "$IGNORE_FILE" | awk '{ print $1 }')
+          fi
+          uv export --locked --all-packages --no-emit-workspace --format requirements-txt |
+            uvx pip-audit -r /dev/stdin --require-hashes --disable-pip "${ignore_args[@]}"
+      - name: Audit npm production dependencies
+        # Blocking, high and critical only. When the plain audit fails and the ignore file has
+        # entries, the audit is re-run as JSON and fails only on high/critical advisories whose
+        # GHSA ID is not in the ignore file.
+        if: inputs.has-node
+        env:
+          IGNORE_FILE: ${{ inputs.npm-audit-ignore-file }}
+          NODE_DIR: ${{ inputs.node-working-directory }}
+        run: |
+          ignore_path=""
+          if [ -n "$IGNORE_FILE" ]; then ignore_path="$(realpath -m "$IGNORE_FILE")"; fi
+          cd "$NODE_DIR"
+
+          if npm audit --omit=dev --audit-level=high; then
+            exit 0
+          fi
+
+          ignored_ids=""
+          if [ -n "$ignore_path" ] && [ -f "$ignore_path" ]; then
+            ignored_ids="$(grep -Ev '^[[:space:]]*(#|$)' "$ignore_path" | awk '{ print $1 }')"
+          fi
+          if [ -z "$ignored_ids" ]; then
+            echo "npm-audit: high/critical advisories found and no accepted-risk entries" >&2
+            exit 1
+          fi
+
+          echo "npm-audit: re-checking against accepted-risk entries in $IGNORE_FILE"
+          audit_json="$(npm audit --omit=dev --json || true)"
+          ignored_json="$(printf '%s\n' "$ignored_ids" | jq -R . | jq -s .)"
+
+          if ! printf '%s' "$audit_json" | jq -e 'has("vulnerabilities")' >/dev/null 2>&1; then
+            echo "npm-audit: npm audit --json did not return a vulnerability report" >&2
+            printf '%s\n' "$audit_json" >&2
+            exit 1
+          fi
+
+          # Each advisory is an object in .vulnerabilities[].via[]; strings there only name another package.
+          advisory_ids="$(printf '%s' "$audit_json" | jq -r '
+            [.vulnerabilities[].via[]
+              | objects
+              | select(.severity == "high" or .severity == "critical")
+              | (.url // "" | capture("(?<ghsa>GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})").ghsa)
+            ] | unique | .[]')"
+
+          ignored_found="$(printf '%s\n' "$advisory_ids" | jq -R . | jq -s -r --argjson ignored "$ignored_json" \
+            'map(select(. != "" and (. as $id | $ignored | index($id)))) | .[]')"
+          unignored_found="$(printf '%s\n' "$advisory_ids" | jq -R . | jq -s -r --argjson ignored "$ignored_json" \
+            'map(select(. != "" and ((. as $id | $ignored | index($id)) | not))) | .[]')"
+
+          if [ -n "$ignored_found" ]; then
+            printf '%s\n' "$ignored_found" | sed 's/^/npm-audit: ignored (accepted risk): /'
+          fi
+          if [ -n "$unignored_found" ]; then
+            printf '%s\n' "$unignored_found" | sed 's/^/npm-audit: not accepted: /' >&2
+            exit 1
+          fi
+          echo "npm-audit: every high/critical advisory is an accepted risk"
+      - name: Audit all npm dependencies (non-blocking)
+        if: inputs.has-node
+        working-directory: ${{ inputs.node-working-directory }}
+        run: |
+          audit_output="$RUNNER_TEMP/npm-audit-full.txt"
+          if npm audit >"$audit_output" 2>&1; then
+            echo "### Full npm audit: no vulnerabilities" >>"$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Full npm audit (non-blocking, dev dependencies included)"
+              echo '```text'
+              cat "$audit_output"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            echo "::warning title=npm audit::Full npm audit found vulnerabilities (dev dependencies included); see the job summary"
+          fi
+          exit 0
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  lint-containers:
+    if: inputs.has-docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint Dockerfiles with hadolint
+        env:
+          HADOLINT_CONFIG: ${{ inputs.hadolint-config }}
+          DOCKERFILES: ${{ inputs.dockerfiles }}
+          # Bump the tag and digest together, by hand (docker buildx imagetools inspect <image>:<tag>).
+          HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+        run: |
+          dockerfile_paths=()
+          if [ -n "$DOCKERFILES" ]; then
+            read -r -a dockerfile_paths <<<"$DOCKERFILES"
+          else
+            while IFS= read -r dockerfile_path; do
+              dockerfile_paths+=("$dockerfile_path")
+            done < <(git ls-files -- 'Dockerfile' '*/Dockerfile' '*.Dockerfile' 'Dockerfile.*' '*/Dockerfile.*')
+          fi
+          if [ "${#dockerfile_paths[@]}" -eq 0 ]; then
+            echo "hadolint: no Dockerfiles found" >&2
+            exit 1
+          fi
+          config_args=()
+          if [ -n "$HADOLINT_CONFIG" ]; then config_args=(--config "$HADOLINT_CONFIG"); fi
+          echo "hadolint: using $HADOLINT_IMAGE on ${dockerfile_paths[*]}"
+          docker run --rm -i -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE" \
+            hadolint "${config_args[@]}" "${dockerfile_paths[@]}"
+          echo "hadolint: no findings"
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          # The default is an exact release; callers that override it must pass one too.
+          version: ${{ inputs.trivy-version }} # zizmor: ignore[unpinned-tools]
+          cache: true
+      - name: Scan Dockerfiles for misconfigurations with Trivy
+        run: >-
+          trivy config --severity HIGH,CRITICAL --exit-code 1 --misconfig-scanners dockerfile
+          --skip-dirs '**/node_modules' --skip-dirs '**/.venv' .
+      - name: Validate compose.yaml
+        run: docker compose config --quiet
+
+  images:
+    if: inputs.has-docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          # The default is an exact release; callers that override it must pass one too.
+          version: ${{ inputs.trivy-version }} # zizmor: ignore[unpinned-tools]
+          cache: true
+      - name: Compute the Trivy DB cache date
+        id: trivy-db-date
+        run: echo "date=$(date -u +%Y-%m-%d)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy/db
+          key: trivy-db-${{ steps.trivy-db-date.outputs.date }}
+          restore-keys: trivy-db-
+      - name: Build the compose images
+        run: docker compose build --pull
+      - name: Scan images and write SBOMs
+        # Every image in compose.yaml is scanned for fixable HIGH/CRITICAL OS and library CVEs, even
+        # when an earlier one fails; the step fails if any did. Writes a CycloneDX SBOM per image
+        # and one for the source lockfiles.
+        env:
+          TRIVYIGNORE_FILE: ${{ inputs.trivyignore-file }}
+          SBOM_DIR: sbom
+        run: |
+          ignore_args=()
+          if [ -n "$TRIVYIGNORE_FILE" ]; then ignore_args=(--ignorefile "$TRIVYIGNORE_FILE"); fi
+          failed_images=""
+          mkdir -p "$SBOM_DIR"
+
+          for image_name in $(docker compose config --images); do
+            echo "==> trivy image $image_name"
+            if ! trivy image --image-src docker --scanners vuln --pkg-types os,library \
+              --severity HIGH,CRITICAL --ignore-unfixed "${ignore_args[@]}" \
+              --exit-code 1 --no-progress "$image_name"; then
+              failed_images="$failed_images $image_name"
+            fi
+            sbom_name="$(printf '%s' "$image_name" | tr '/:' '__')"
+            trivy image --image-src docker --format cyclonedx --no-progress \
+              --output "$SBOM_DIR/$sbom_name.cdx.json" "$image_name" ||
+              failed_images="$failed_images $image_name(sbom)"
+          done
+
+          echo "==> trivy fs source SBOM"
+          trivy fs --include-dev-deps --format cyclonedx --no-progress \
+            --skip-dirs '**/node_modules' --skip-dirs '**/.venv' --skip-dirs .git \
+            --skip-dirs "$SBOM_DIR" --skip-dirs dist --skip-dirs '**/dist' \
+            --output "$SBOM_DIR/source.cdx.json" . ||
+            failed_images="$failed_images source(sbom)"
+
+          if [ -n "$failed_images" ]; then
+            echo "scan-images: failed:$failed_images" >&2
+            exit 1
+          fi
+          echo "scan-images: no fixable HIGH/CRITICAL vulnerabilities"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ inputs.sbom-artifact-name }}
+          path: sbom/
+          retention-days: 30

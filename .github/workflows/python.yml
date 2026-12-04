@@ -1,0 +1,60 @@
+name: Python
+
+# Lint, type-check and test uv projects: ruff check, ruff format --check, pyright (optional) and
+# pytest with a coverage gate, for every package directory on every Python version.
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: JSON list of package directories, relative to the repo root (e.g. '["lib", "app"]').
+        required: true
+        type: string
+      python-versions:
+        description: JSON list of Python versions to test on.
+        required: false
+        type: string
+        default: '["3.12", "3.13"]'
+      coverage-threshold:
+        description: Minimum total coverage in percent (pytest --cov-fail-under).
+        required: false
+        type: number
+        default: 90
+      run-pyright:
+        description: Run pyright after ruff.
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.package }} (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(inputs.packages) }}
+        python: ${{ fromJSON(inputs.python-versions) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - if: inputs.run-pyright
+        run: uv run pyright
+      - name: Run pytest with the coverage gate
+        env:
+          COVERAGE_THRESHOLD: ${{ inputs.coverage-threshold }}
+        run: uv run pytest --cov --cov-fail-under="$COVERAGE_THRESHOLD"

@@ -1,0 +1,78 @@
+name: Node
+
+# npm ci, then the lint, typecheck, test and build npm scripts of one package. Leave a script name
+# empty to skip that step.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory holding package.json and package-lock.json.
+        required: false
+        type: string
+        default: "."
+      node-version-file:
+        description: Node version file for actions/setup-node. Empty means <working-directory>/.nvmrc.
+        required: false
+        type: string
+        default: ""
+      lint-script:
+        description: npm script that lints. Empty skips it.
+        required: false
+        type: string
+        default: lint
+      typecheck-script:
+        description: npm script that type-checks. Empty skips it.
+        required: false
+        type: string
+        default: typecheck
+      test-script:
+        description: npm script that runs the tests. Empty skips it.
+        required: false
+        type: string
+        default: test
+      build-script:
+        description: npm script that builds. Empty skips it.
+        required: false
+        type: string
+        default: build
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.node-version-file || format('{0}/.nvmrc', inputs.working-directory) }}
+          cache: npm
+          cache-dependency-path: ${{ format('{0}/package-lock.json', inputs.working-directory) }}
+      - run: npm ci
+      - name: npm run ${{ inputs.lint-script }}
+        if: inputs.lint-script != ''
+        env:
+          NPM_SCRIPT: ${{ inputs.lint-script }}
+        run: npm run "$NPM_SCRIPT"
+      - name: npm run ${{ inputs.typecheck-script }}
+        if: inputs.typecheck-script != ''
+        env:
+          NPM_SCRIPT: ${{ inputs.typecheck-script }}
+        run: npm run "$NPM_SCRIPT"
+      - name: npm run ${{ inputs.test-script }}
+        if: inputs.test-script != ''
+        env:
+          NPM_SCRIPT: ${{ inputs.test-script }}
+        run: npm run "$NPM_SCRIPT"
+      - name: npm run ${{ inputs.build-script }}
+        if: inputs.build-script != ''
+        env:
+          NPM_SCRIPT: ${{ inputs.build-script }}
+        run: npm run "$NPM_SCRIPT"

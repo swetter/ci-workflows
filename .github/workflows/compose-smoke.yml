@@ -1,0 +1,116 @@
+name: Compose smoke
+
+# Start the docker compose stack, run pytest integration tests against it and, optionally, the
+# Playwright end-to-end tests of a Node package. Inputs reach run steps only through env vars.
+
+on:
+  workflow_call:
+    inputs:
+      integration-test-path:
+        description: Path passed to pytest for the integration tests. Empty skips them.
+        required: false
+        type: string
+        default: tests/integration
+      uv-group:
+        description: uv dependency group holding the integration test dependencies (uv run --only-group).
+        required: false
+        type: string
+        default: integration
+      e2e-working-directory:
+        description: Node package with an npm test:e2e script (Playwright). Empty skips the e2e tests.
+        required: false
+        type: string
+        default: ""
+      e2e-node-version-file:
+        description: Node version file for the e2e tests. Empty means <e2e-working-directory>/.nvmrc.
+        required: false
+        type: string
+        default: ""
+      frontend-url:
+        description: URL the e2e tests open, exported as FRONTEND_URL.
+        required: false
+        type: string
+        default: http://localhost:8080
+      wait-timeout:
+        description: Seconds docker compose up --wait waits for healthy services.
+        required: false
+        type: number
+        default: 180
+      python-version:
+        description: Python version for the integration tests.
+        required: false
+        type: string
+        default: "3.12"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        if: inputs.integration-test-path != ''
+        with:
+          enable-cache: true
+          python-version: ${{ inputs.python-version }}
+      - name: Start the stack
+        env:
+          WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
+        run: docker compose up --build --wait --wait-timeout "$WAIT_TIMEOUT"
+      - name: Run integration tests
+        if: inputs.integration-test-path != ''
+        env:
+          UV_GROUP: ${{ inputs.uv-group }}
+          INTEGRATION_TEST_PATH: ${{ inputs.integration-test-path }}
+        run: uv run --locked --only-group "$UV_GROUP" pytest "$INTEGRATION_TEST_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.e2e-working-directory != ''
+        with:
+          node-version-file: ${{ inputs.e2e-node-version-file || format('{0}/.nvmrc', inputs.e2e-working-directory) }}
+          cache: npm
+          cache-dependency-path: ${{ format('{0}/package-lock.json', inputs.e2e-working-directory) }}
+      - name: Install e2e dependencies
+        if: inputs.e2e-working-directory != ''
+        working-directory: ${{ inputs.e2e-working-directory }}
+        run: npm ci
+      - name: Read the locked Playwright version
+        if: inputs.e2e-working-directory != ''
+        id: playwright-version
+        working-directory: ${{ inputs.e2e-working-directory }}
+        run: echo "version=$(node -p "require('./package-lock.json').packages['node_modules/@playwright/test'].version")" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.e2e-working-directory != ''
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Chromium headless shell and its system dependencies
+        if: inputs.e2e-working-directory != ''
+        working-directory: ${{ inputs.e2e-working-directory }}
+        # The browser download is skipped when the cache restored it; --with-deps still installs
+        # the apt packages, which the cache does not hold.
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Run end-to-end tests
+        if: inputs.e2e-working-directory != ''
+        working-directory: ${{ inputs.e2e-working-directory }}
+        env:
+          FRONTEND_URL: ${{ inputs.frontend-url }}
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && inputs.e2e-working-directory != ''
+        with:
+          name: playwright-report
+          path: |
+            ${{ inputs.e2e-working-directory }}/playwright-report/
+            ${{ inputs.e2e-working-directory }}/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Show container logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
