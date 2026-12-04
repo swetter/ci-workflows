@@ -47,28 +47,28 @@ concurrency:
 
 jobs:
   python:
-    uses: swetter/ci-workflows/.github/workflows/python.yml@V1_SHA # v1.0.0
+    uses: swetter/ci-workflows/.github/workflows/python.yml@b58976a5bd6d8006a3f6329acd7cb652eb491002 # v1.0.0
     with:
       packages: '["lib", "app"]'
 
   build:
     needs: python
-    uses: swetter/ci-workflows/.github/workflows/python-build.yml@V1_SHA # v1.0.0
+    uses: swetter/ci-workflows/.github/workflows/python-build.yml@b58976a5bd6d8006a3f6329acd7cb652eb491002 # v1.0.0
 
   frontend:
-    uses: swetter/ci-workflows/.github/workflows/node.yml@V1_SHA # v1.0.0
+    uses: swetter/ci-workflows/.github/workflows/node.yml@b58976a5bd6d8006a3f6329acd7cb652eb491002 # v1.0.0
     with:
       working-directory: web
       test-script: test:coverage
 
   smoke:
     needs: [python, frontend]
-    uses: swetter/ci-workflows/.github/workflows/compose-smoke.yml@V1_SHA # v1.0.0
+    uses: swetter/ci-workflows/.github/workflows/compose-smoke.yml@b58976a5bd6d8006a3f6329acd7cb652eb491002 # v1.0.0
     with:
       e2e-working-directory: web
 
   security:
-    uses: swetter/ci-workflows/.github/workflows/security.yml@V1_SHA # v1.0.0
+    uses: swetter/ci-workflows/.github/workflows/security.yml@b58976a5bd6d8006a3f6329acd7cb652eb491002 # v1.0.0
     permissions:
       contents: read
       pull-requests: read # gitleaks lists the pull request's commits through the API
